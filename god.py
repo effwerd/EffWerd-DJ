@@ -18,7 +18,6 @@ import soundfile as sf
 import sounddevice as sd
 from audio_dsp import DeckDSP
 from dj_transition import (
-    choose_transition_candidate,
     next_phrase_boundary,
     plan_candidate,
     transition_duration_profile,
@@ -4785,81 +4784,44 @@ class DMXController(QMainWindow):
             "duration": source.duration(),
             "frames": [],
         }
-        current_path = source_entry.get("audio_path", "")
-        selected_audio_path = None
-        selected_item = self.dj_playlist_widget.currentItem()
-        if selected_item is not None:
-            selected_index = selected_item.data(Qt.ItemDataRole.UserRole)
-            if selected_index is None or not 0 <= selected_index < len(self.playlist):
-                self.statusBar().showMessage(
-                    "The selected playlist track is no longer available.", 4000)
-                return
-            selected_entry = self.playlist[selected_index]
-            selected_audio_path = selected_entry.get("audio_path", "")
-            if not selected_audio_path:
-                self.statusBar().showMessage(
-                    "The selected playlist track has no audio file.", 4000)
-                return
-            if selected_audio_path == current_path:
-                selected_audio_path = None
-
-        current_index = next(
-            (i for i, entry in enumerate(self.playlist)
-             if entry.get("audio_path", "") == current_path), -1)
-        candidates = []
-        for index, entry in enumerate(self.playlist):
-            audio_path = entry.get("audio_path", "")
-            if (not audio_path or audio_path == current_path
-                    or not Path(audio_path).is_file()):
-                continue
-            payload = self._read_transition_payload(entry)
-            if payload is None:
-                continue
-            plan = plan_candidate(
-                source_payload, payload, source.position(), effective_bpm,
-                source_key)
-            if plan is None:
-                continue
-            candidate_bpm = float(payload.get("estimated_bpm", 0.0) or 0.0)
-            candidate_key = payload.get(
-                "camelot_key", entry.get("camelot_key", ""))
-            distance = (
-                (index - current_index) % len(self.playlist)
-                if current_index >= 0 else index)
-            candidates.append((
-                plan["score"], -distance, entry, payload, candidate_bpm,
-                candidate_key, plan))
-
-        selected = choose_transition_candidate(
-            candidates, preferred_audio_path=selected_audio_path)
-        if selected is None:
-            if selected_audio_path:
-                selected_entry = self.playlist[selected_index]
-                self.statusBar().showMessage(
-                    f"'{selected_entry.get('name', 'Selected track')}' isn't "
-                    "analyzed or can't be beatmatched with this deck; no substitute "
-                    "track was chosen.",
-                    7000)
-            else:
-                self.statusBar().showMessage(
-                    "No compatible analyzed playlist tracks are available.",
-                    4000)
-            return
-        _, _, next_entry, next_payload, next_bpm, next_key, plan = selected
-
         target_id = "B" if source_id == "A" else "A"
         target = AUDIO_ENGINE.deck_b if target_id == "B" else AUDIO_ENGINE.deck_a
         target_widget = self.deck_b if target_id == "B" else self.deck_a
-        self._load_playlist_entry_onto_deck(next_entry, target_id)
-        if (target.audio is None or target.entry is None
-                or target.entry.get("audio_path") != next_entry.get("audio_path")):
+        target_entry = target.entry
+        if target.audio is None or target_entry is None:
+            self.statusBar().showMessage(
+                f"Load the incoming song onto Deck {target_id} before transitioning.",
+                5000)
+            return
+        if target_entry.get("audio_path") == source_entry.get("audio_path"):
+            self.statusBar().showMessage(
+                "Both decks have the same song loaded; choose another incoming track.",
+                5000)
+            return
+        target_payload = self._read_transition_payload(target_entry)
+        if target_payload is None:
+            self.statusBar().showMessage(
+                f"The song loaded on Deck {target_id} needs analysis before it can be "
+                "beatmatched.",
+                6000)
+            return
+        target_bpm = self.deck_b_bpm if target_id == "B" else self.deck_a_bpm
+        target_key = self.deck_b_camelot if target_id == "B" else self.deck_a_camelot
+        plan = plan_candidate(
+            source_payload, target_payload, source.position(), effective_bpm,
+            source_key)
+        if plan is None:
+            self.statusBar().showMessage(
+                f"The song loaded on Deck {target_id} is outside the supported "
+                "beatmatch range. No replacement track was selected.",
+                7000)
             return
 
         initial_target_factor = target.pitch_factor
         target_factor = plan["factor"] or 1.0
-        target.set_pitch_factor(target_factor)
-        target_widget.set_pitch_factor(target_factor)
-        target.set_transition_gain(0.0)
+        target_was_playing = target.is_playing()
+        if not target_was_playing:
+            target.set_transition_gain(0.0)
         context = {
             "phase": "preparing",
             "source": source,
@@ -4869,12 +4831,13 @@ class DMXController(QMainWindow):
             "source_id": source_id,
             "target_id": target_id,
             "source_entry": source_entry,
-            "target_entry": next_entry,
+            "target_entry": dict(target_entry),
             "source_payload": source_payload,
-            "target_payload": next_payload,
+            "target_payload": target_payload,
             "source_bpm": source_bpm,
-            "target_bpm": next_bpm,
-            "target_key": next_key,
+            "target_bpm": target_bpm,
+            "target_key": target_key,
+            "target_was_playing": target_was_playing,
             "plan": plan,
             "initial_target_factor": initial_target_factor,
             "target_factor": target_factor,
@@ -4894,14 +4857,21 @@ class DMXController(QMainWindow):
             self.dj_auto_transition_button.setEnabled(False)
             worker.start()
             return
+        target.set_pitch_factor(target_factor)
+        target_widget.set_pitch_factor(target_factor)
         self._schedule_automatic_transition(context)
 
     def _on_transition_stretched(self, context, result):
         if self._automatic_transition is not context:
             return
         self._transition_stretch_worker = None
-        context["target"].install_keylock_audio(
-            result["audio"], result["stems"], result["factor"])
+        if context["target_was_playing"]:
+            context["stretch_result"] = result
+        else:
+            context["target"].install_keylock_audio(
+                result["audio"], result["stems"], result["factor"])
+            context["target"].set_pitch_factor(result["factor"])
+            context["target_widget"].set_pitch_factor(result["factor"])
         self._schedule_automatic_transition(context)
 
     def _on_transition_stretch_failed(self, context, error):
@@ -4974,8 +4944,10 @@ class DMXController(QMainWindow):
                 "Not enough outgoing audio remains for a safe transition.", 5000)
             return
 
-        target.seek_seconds(transition["plan"]["incoming_entry"])
-        target.set_playing(False)
+        transition["target_was_playing"] = target.is_playing()
+        if not transition["target_was_playing"]:
+            target.seek_seconds(transition["plan"]["incoming_entry"])
+            target.set_playing(False)
         transition.update({
             "phase": "waiting",
             "source_out": source_out,
@@ -5006,8 +4978,9 @@ class DMXController(QMainWindow):
         fader = transition["start_value"] + (
             transition["end_value"] - transition["start_value"]) * smooth
         self.crossfader.setValue(round(fader))
-        target.set_transition_gain(min(
-            1.0, smooth / max(target.crossfade_gain, 0.001)))
+        if transition["target_needs_fade"]:
+            target.set_transition_gain(min(
+                1.0, smooth / max(target.crossfade_gain, 0.001)))
 
         source_stems = set(source.stems)
         target_stems = set(target.stems)
@@ -5113,7 +5086,8 @@ class DMXController(QMainWindow):
         if transition:
             target = transition.get("target")
             if target is not None:
-                target.set_playing(False)
+                if not transition.get("target_was_playing", False):
+                    target.set_playing(False)
                 target.set_transition_gain(1.0)
                 target.set_dsp_controls()
                 target.set_stem_gains(
@@ -5153,11 +5127,29 @@ class DMXController(QMainWindow):
                 return
             if now < transition["start_time"]:
                 return
+            target = transition["target"]
+            target_was_running = target.is_playing()
+            stretch_result = transition.pop("stretch_result", None)
+            if stretch_result is not None:
+                target.install_keylock_audio(
+                    stretch_result["audio"], stretch_result["stems"],
+                    stretch_result["factor"])
+                target.set_pitch_factor(stretch_result["factor"])
+                transition["target_widget"].set_pitch_factor(
+                    stretch_result["factor"])
+            elif transition["target_was_playing"]:
+                target.set_pitch_factor(transition["target_factor"])
+                transition["target_widget"].set_pitch_factor(
+                    transition["target_factor"])
+            if not target_was_running:
+                target.set_transition_gain(0.0)
+                target.seek_seconds(transition["plan"]["incoming_entry"])
             transition["source"].set_stem_mix_enabled(
                 bool(transition["source"].stems), fade_seconds=0.15)
-            transition["target"].set_stem_mix_enabled(
-                bool(transition["target"].stems), fade_seconds=0.15)
-            transition["target"].set_playing(True)
+            target.set_stem_mix_enabled(
+                bool(target.stems), fade_seconds=0.15)
+            target.set_playing(True)
+            transition["target_needs_fade"] = not target_was_running
             transition["started"] = True
             transition["phase"] = "mixing"
 

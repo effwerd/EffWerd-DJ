@@ -77,22 +77,6 @@ def transition_duration_profile(planned_sec, planned_beats, remaining_sec):
     }
 
 
-def choose_transition_candidate(candidates, preferred_audio_path=None):
-    """Prefer an explicitly selected track; otherwise rank by score and order."""
-    candidates = list(candidates)
-    if preferred_audio_path:
-        return next(
-            (candidate for candidate in candidates
-             if candidate[2].get("audio_path") == preferred_audio_path),
-            None,
-        )
-    return max(
-        candidates,
-        key=lambda candidate: (candidate[0], candidate[1]),
-        default=None,
-    )
-
-
 def _stem(frame, name):
     levels = frame.get("stem_levels", {})
     if isinstance(levels, dict) and name in levels:
