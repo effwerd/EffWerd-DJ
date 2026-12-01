@@ -16,6 +16,12 @@ from serial.tools import list_ports
 import numpy as np
 import soundfile as sf
 import sounddevice as sd
+from audio_dsp import DeckDSP
+from dj_transition import (
+    next_phrase_boundary,
+    plan_candidate,
+    transition_duration_profile,
+)
 
 from PySide6.QtCore import (
     Qt, QTimer, QThread, Signal, QSize, QPoint, QRectF, QPointF, QMimeData
@@ -54,6 +60,36 @@ class NoWheelComboBox(QComboBox):
 QSpinBox = NoWheelSpinBox
 QDoubleSpinBox = NoWheelDoubleSpinBox
 QComboBox = NoWheelComboBox
+
+
+class TransitionStretchWorker(QThread):
+    prepared = Signal(object)
+    failed = Signal(str)
+
+    def __init__(self, audio, stems, factor, parent=None):
+        super().__init__(parent)
+        self.audio = audio
+        self.stems = stems
+        self.factor = float(factor)
+
+    def run(self):
+        try:
+            import librosa
+
+            audio = librosa.effects.time_stretch(
+                self.audio.T, rate=self.factor).T.astype(np.float32, copy=False)
+            stems = {
+                key: librosa.effects.time_stretch(
+                    samples.T, rate=self.factor).T.astype(np.float32, copy=False)
+                for key, samples in self.stems.items()
+            }
+            self.prepared.emit({
+                "audio": audio,
+                "stems": stems,
+                "factor": self.factor,
+            })
+        except Exception as exc:
+            self.failed.emit(str(exc))
 
 
 class DetentSlider(QSlider):
@@ -539,6 +575,10 @@ class DeckSource:
         self.stems = {}
         self.keylock_stems = {}
         self.stem_mutes = {}
+        self.stem_gains = {}
+        self.stem_gain_targets = {}
+        self.stem_gain_remaining = {}
+        self.stem_mix_enabled = False
         self.sample_rate = DECK_RATE
         self.frames_total = 0
         self.frames_played = 0.0
@@ -549,10 +589,14 @@ class DeckSource:
         self.stem_mix_ratio = 0.0
         self.stem_xfade_remaining = 0
         self.stem_xfade_from = 0.0
+        self.stem_xfade_total = 0
         self.pitch_factor = 1.0
+        self.keylock_factor = 1.0
+        self.transition_gain = 1.0
         self.entry = None
         self.load_time = 0.0
         self._prev_tail = None
+        self.dsp = DeckDSP(self.sample_rate)
 
     def load(self, audio, stems, sample_rate, entry, keylock=False):
         audio = np_repeat_stereo(audio)
@@ -565,6 +609,10 @@ class DeckSource:
             self.stems = {k: v.astype(np.float32, copy=False) for k, v in prepared_stems.items()}
             self.keylock_stems = {}
             self.stem_mutes = {k: False for k in self.stems}
+            self.stem_gains = {k: 1.0 for k in self.stems}
+            self.stem_gain_targets = dict(self.stem_gains)
+            self.stem_gain_remaining = {k: 0 for k in self.stems}
+            self.stem_mix_enabled = False
             self.sample_rate = int(sample_rate) or DECK_RATE
             self.frames_total = self.audio.shape[0]
             self.frames_played = 0.0
@@ -572,9 +620,15 @@ class DeckSource:
             self.stem_mix_ratio = 0.0
             self.stem_xfade_remaining = 0
             self.stem_xfade_from = 0.0
+            self.stem_xfade_total = 0
             self.entry = dict(entry) if entry else None
             self.keylock = bool(keylock)
+            self.keylock_factor = 1.0
+            self.transition_gain = 1.0
             self.load_time = time.monotonic()
+            self.dsp.sample_rate = self.sample_rate
+            self.dsp._build_filters()
+            self.dsp.reset()
 
     def clear(self):
         with self.lock:
@@ -583,6 +637,10 @@ class DeckSource:
             self.stems = {}
             self.keylock_stems = {}
             self.stem_mutes = {}
+            self.stem_gains = {}
+            self.stem_gain_targets = {}
+            self.stem_gain_remaining = {}
+            self.stem_mix_enabled = False
             self.frames_total = 0
             self.frames_played = 0.0
             self.playing = False
@@ -590,18 +648,60 @@ class DeckSource:
             self.stem_mix_ratio = 0.0
             self.stem_xfade_remaining = 0
             self.stem_xfade_from = 0.0
+            self.stem_xfade_total = 0
             self.load_time = 0.0
+            self.transition_gain = 1.0
+            self.keylock_factor = 1.0
+            self.dsp.reset()
 
     def set_stem_mute(self, key, muted):
         with self.lock:
             self.stem_mutes[key] = bool(muted)
-            target = 1.0 if any(self.stem_mutes.values()) else 0.0
+            target = 1.0 if (
+                self.stem_mix_enabled or any(self.stem_mutes.values())) else 0.0
             if abs(target - self.stem_mix_ratio) > 1e-4:
                 self.stem_xfade_from = self.stem_mix_ratio
                 self.stem_xfade_remaining = max(
                     self.stem_xfade_remaining,
                     int(self.sample_rate * 0.02),
                 )
+                self.stem_xfade_total = self.stem_xfade_remaining
+
+    def set_stem_mix_enabled(self, enabled, fade_seconds=0.25):
+        with self.lock:
+            if not self.stems:
+                return False
+            self.stem_mix_enabled = bool(enabled)
+            target = 1.0 if (
+                self.stem_mix_enabled or any(self.stem_mutes.values())) else 0.0
+            if abs(target - self.stem_mix_ratio) > 1e-4:
+                self.stem_xfade_from = self.stem_mix_ratio
+                self.stem_xfade_remaining = max(
+                    1, int(self.sample_rate * max(0.0, float(fade_seconds))))
+                self.stem_xfade_total = self.stem_xfade_remaining
+            return True
+
+    def set_stem_gains(self, gains, fade_seconds=0.25):
+        with self.lock:
+            fade_frames = max(
+                0, int(self.sample_rate * max(0.0, float(fade_seconds))))
+            for key, value in gains.items():
+                if key not in self.stems:
+                    continue
+                target = max(0.0, min(1.0, float(value)))
+                self.stem_gain_targets[key] = target
+                if fade_frames == 0:
+                    self.stem_gains[key] = target
+                    self.stem_gain_remaining[key] = 0
+                else:
+                    self.stem_gain_remaining[key] = fade_frames
+
+    def set_transition_gain(self, value):
+        with self.lock:
+            self.transition_gain = max(0.0, min(1.0, float(value)))
+
+    def set_dsp_controls(self, **controls):
+        self.dsp.set_controls(**controls)
 
     def duration(self):
         with self.lock:
@@ -613,14 +713,22 @@ class DeckSource:
         with self.lock:
             if self.sample_rate <= 0:
                 return 0.0
-            return self.frames_played / float(self.sample_rate)
+            position = self.frames_played / float(self.sample_rate)
+            return position * self.keylock_factor if self.keylock else position
 
     def seek_seconds(self, seconds):
         with self.lock:
             if self.frames_total <= 0:
                 return
+            position = float(seconds)
+            if self.keylock:
+                position /= max(0.5, self.keylock_factor)
             self.frames_played = float(
-                max(0, min(self.frames_total, seconds * self.sample_rate))
+                max(0, min(
+                    self.keylock_audio.shape[0] if self.keylock_audio is not None
+                    else self.frames_total,
+                    position * self.sample_rate,
+                ))
             )
 
     def set_playing(self, value):
@@ -644,6 +752,23 @@ class DeckSource:
     def set_pitch_factor(self, factor):
         self.pitch_factor = max(0.5, min(2.0, float(factor)))
 
+    def install_keylock_audio(self, audio, stems, factor):
+        with self.lock:
+            original_position = (
+                self.frames_played / float(self.sample_rate)
+                if not self.keylock else
+                self.frames_played / float(self.sample_rate) * self.keylock_factor
+            )
+            self.keylock_audio = np.asarray(audio, dtype=np.float32)
+            self.keylock_stems = {
+                key: np.asarray(samples, dtype=np.float32)
+                for key, samples in stems.items()
+            }
+            self.keylock_factor = max(0.5, min(2.0, float(factor)))
+            self.frames_played = (
+                original_position / self.keylock_factor * self.sample_rate)
+            self.keylock = True
+
     def set_keylock(self, enabled):
         enabled = bool(enabled)
         with self.lock:
@@ -656,6 +781,11 @@ class DeckSource:
                 try:
                     import librosa
                     factor = self.pitch_factor if self.pitch_factor > 0 else 1.0
+                    original_position = (
+                        self.frames_played / float(self.sample_rate)
+                        if not self.keylock else
+                        self.frames_played / float(self.sample_rate) * self.keylock_factor
+                    )
                     if abs(factor - 1.0) > 0.001:
                         stretched = librosa.effects.time_stretch(
                             self.audio.T, rate=factor
@@ -672,13 +802,22 @@ class DeckSource:
                         else:
                             stretched_stems[k] = v
                     self.keylock_stems = stretched_stems
+                    self.keylock_factor = factor
+                    self.frames_played = original_position / factor * self.sample_rate
                     self.keylock = True
                 except Exception:
                     self.keylock = False
             else:
+                original_position = (
+                    self.frames_played / float(self.sample_rate) * self.keylock_factor
+                    if self.keylock else
+                    self.frames_played / float(self.sample_rate)
+                )
                 self.keylock = False
                 self.keylock_audio = None
                 self.keylock_stems = {}
+                self.keylock_factor = 1.0
+                self.frames_played = original_position * self.sample_rate
 
     def _read_fractional(self, data, start, end):
         n_out = int(round(end - start))
@@ -747,7 +886,13 @@ class DeckSource:
                 n = resampled.shape[0]
 
             stem_chunk = None
-            if self.stem_xfade_remaining > 0 or self.stem_mix_ratio > 0.001:
+            stem_wanted = self.stem_mix_enabled or any(self.stem_mutes.values())
+            stem_active = (
+                bool(self.stems)
+                and (stem_wanted or self.stem_mix_ratio > 0.001
+                     or self.stem_xfade_remaining > 0)
+            )
+            if stem_active:
                 stem_src = self.keylock_stems if (self.keylock and self.keylock_stems) else self.stems
                 out_positions = pos + np.arange(n, dtype=np.float64) * advance
                 out_positions = np.clip(out_positions, 0.0, total_src - 1.0)
@@ -761,34 +906,54 @@ class DeckSource:
                         continue
                     lo = np.clip(i_lo_s, 0, arr.shape[0] - 1)
                     hi = np.clip(lo + 1, 0, arr.shape[0] - 1)
-                    stem_mix += arr[lo] * (1.0 - frac_s) + arr[hi] * frac_s
-                np.clip(stem_mix, -1.0, 1.0, out=stem_mix)
+                    stem_samples = arr[lo] * (1.0 - frac_s) + arr[hi] * frac_s
+                    remaining = self.stem_gain_remaining.get(key, 0)
+                    current_gain = self.stem_gains.get(key, 1.0)
+                    target_gain = self.stem_gain_targets.get(key, current_gain)
+                    if remaining > 0:
+                        count = min(remaining, n)
+                        ramp = np.arange(1, count + 1, dtype=np.float32) / float(remaining)
+                        gains = np.full(n, target_gain, dtype=np.float32)
+                        gains[:count] = current_gain + (
+                            target_gain - current_gain) * ramp
+                        stem_samples *= gains[:, None]
+                        current_gain += (target_gain - current_gain) * (
+                            count / float(remaining))
+                        self.stem_gains[key] = current_gain
+                        self.stem_gain_remaining[key] = max(0, remaining - count)
+                    else:
+                        stem_samples *= current_gain
+                    stem_mix += stem_samples
                 stem_chunk = stem_mix
 
-            if stem_chunk is not None:
-                if self.stem_xfade_remaining > 0:
-                    target = 1.0 if any(self.stem_mutes.values()) else 0.0
-                    xf = min(self.stem_xfade_remaining, n)
-                    t = np.linspace(0.0, 1.0, xf, dtype=np.float32)[:, None]
-                    begin = self.stem_xfade_from
-                    blended = begin * (1.0 - t) + target * t
-                    head = resampled[:xf] * (1.0 - blended) + stem_chunk[:xf] * blended
-                    out[:xf] += head * self.gain * self.crossfade_gain
-                    if xf < n:
-                        ratio = target
-                        out[xf:n] += (
-                            resampled[xf:n] * (1.0 - ratio)
-                            + stem_chunk[xf:n] * ratio
-                        ) * self.gain * self.crossfade_gain
-                    self.stem_mix_ratio = target
-                    self.stem_xfade_remaining = max(0, self.stem_xfade_remaining - xf)
-                else:
-                    ratio = self.stem_mix_ratio
-                    out[:n] += (
-                        resampled[:n] * (1.0 - ratio) + stem_chunk[:n] * ratio
-                    ) * self.gain * self.crossfade_gain
+            if stem_chunk is not None and self.stem_xfade_remaining > 0:
+                target_ratio = 1.0 if stem_wanted else 0.0
+                xf = min(self.stem_xfade_remaining, n)
+                total = max(1, self.stem_xfade_total)
+                completed = total - self.stem_xfade_remaining
+                t = (completed + np.arange(1, xf + 1, dtype=np.float32)) / total
+                ratios = self.stem_xfade_from + (
+                    target_ratio - self.stem_xfade_from) * t
+                deck_chunk = resampled[:n].copy()
+                deck_chunk[:xf] = (
+                    resampled[:xf] * (1.0 - ratios[:, None])
+                    + stem_chunk[:xf] * ratios[:, None]
+                )
+                if xf < n:
+                    deck_chunk[xf:] = stem_chunk[xf:]
+                self.stem_mix_ratio = min(1.0, float(ratios[-1]))
+                self.stem_xfade_remaining = max(0, self.stem_xfade_remaining - xf)
+                if self.stem_xfade_remaining == 0:
+                    self.stem_mix_ratio = target_ratio
+            elif stem_chunk is not None and self.stem_mix_ratio > 0.001:
+                deck_chunk = stem_chunk
             else:
-                out[:n] += resampled[:n] * self.gain * self.crossfade_gain
+                deck_chunk = resampled[:n]
+
+            processed = self.dsp.process(deck_chunk)
+            out[:n] += (
+                processed * self.gain * self.crossfade_gain * self.transition_gain
+            )
 
             self.frames_played = min(pos + frames * advance, total_src)
             if self.frames_played >= total_src - 0.5:
@@ -3396,6 +3561,8 @@ class DMXController(QMainWindow):
         self.preload_workers = {}
         self.preload_failures = {}
         self.dj_mode_active = False
+        self._automatic_transition = None
+        self._transition_stretch_worker = None
 
         self.deck_a_entry = None
         self.deck_b_entry = None
@@ -3479,6 +3646,11 @@ class DMXController(QMainWindow):
         self.piano_timer = QTimer(self)
         self.piano_timer.timeout.connect(self.tick_piano)
         self.piano_timer.start(15)
+
+        self.dj_auto_transition_timer = QTimer(self)
+        self.dj_auto_transition_timer.setInterval(20)
+        self.dj_auto_transition_timer.timeout.connect(
+            self._advance_automatic_transition)
 
         saved_sf = self.config.get("piano_soundfont", "")
         if saved_sf:
@@ -4186,6 +4358,14 @@ class DMXController(QMainWindow):
         master_row.addWidget(self.dj_master_label)
         dj_center_layout.addLayout(master_row)
 
+        self.dj_auto_transition_button = QPushButton("Automatic Transition")
+        self.dj_auto_transition_button.setToolTip(
+            "Choose an analyzed track using beat, key, phrase, energy, and stem context; "
+            "beatmatch and transition with EQ, filters, and effects.")
+        self.dj_auto_transition_button.clicked.connect(
+            self._start_automatic_transition)
+        dj_center_layout.addWidget(self.dj_auto_transition_button)
+
         dj_center.setMinimumWidth(260)
         dj_layout.addWidget(dj_center, 1, 1)
 
@@ -4371,6 +4551,7 @@ class DMXController(QMainWindow):
             self._update_dmx_source_label()
             self._switch_dj_dmx_to(self.dmx_source)
         else:
+            self._cancel_automatic_transition()
             self.dj_mode_button.setText("Enter DJ Mode")
             self.music_middle_stack.setCurrentIndex(0)
             self.music_bottom_container.setVisible(True)
@@ -4548,6 +4729,432 @@ class DMXController(QMainWindow):
         else:
             deck = self.dmx_source
         self._load_playlist_entry_onto_deck(self.playlist[idx], deck)
+
+    def _read_transition_payload(self, entry):
+        show_path = entry.get("show_path", "")
+        if not show_path or not Path(show_path).is_file():
+            return None
+        try:
+            payload = json.loads(Path(show_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return None
+        return payload if isinstance(payload, dict) else None
+
+    def _start_automatic_transition(self):
+        if self._automatic_transition is not None:
+            return
+
+        playing = [
+            ("A", AUDIO_ENGINE.deck_a, self.deck_a, self.deck_a_entry,
+             self.deck_a_bpm, self.deck_a_camelot),
+            ("B", AUDIO_ENGINE.deck_b, self.deck_b, self.deck_b_entry,
+             self.deck_b_bpm, self.deck_b_camelot),
+        ]
+        playing = [deck for deck in playing
+                   if deck[1].audio is not None and deck[1].is_playing()]
+        if not playing:
+            self.statusBar().showMessage(
+                "Start a song on either deck before beginning an automatic transition.",
+                4000)
+            return
+        if len(playing) == 1:
+            source_id, source, _, source_entry, source_bpm, source_key = playing[0]
+        else:
+            source_id = "B" if self.crossfader.value() > 500 else "A"
+            source = AUDIO_ENGINE.deck_b if source_id == "B" else AUDIO_ENGINE.deck_a
+            source_entry = self.deck_b_entry if source_id == "B" else self.deck_a_entry
+            source_bpm = self.deck_b_bpm if source_id == "B" else self.deck_a_bpm
+            source_key = self.deck_b_camelot if source_id == "B" else self.deck_a_camelot
+
+        if source_entry is None:
+            self.statusBar().showMessage(
+                "The playing deck has no playlist track context to transition from.",
+                4000)
+            return
+        effective_bpm = source_bpm * source.pitch_factor
+        if effective_bpm <= 0:
+            self.statusBar().showMessage(
+                "The playing track has no analyzed BPM. Analyze it before transitioning.",
+                4000)
+            return
+
+        source_payload = self._read_transition_payload(source_entry) or {
+            "estimated_bpm": source_bpm,
+            "camelot_key": source_key,
+            "duration": source.duration(),
+            "frames": [],
+        }
+        current_path = source_entry.get("audio_path", "")
+        current_index = next(
+            (i for i, entry in enumerate(self.playlist)
+             if entry.get("audio_path", "") == current_path), -1)
+        candidates = []
+        for index, entry in enumerate(self.playlist):
+            audio_path = entry.get("audio_path", "")
+            if (not audio_path or audio_path == current_path
+                    or not Path(audio_path).is_file()):
+                continue
+            payload = self._read_transition_payload(entry)
+            if payload is None:
+                continue
+            plan = plan_candidate(
+                source_payload, payload, source.position(), effective_bpm,
+                source_key)
+            if plan is None:
+                continue
+            candidate_bpm = float(payload.get("estimated_bpm", 0.0) or 0.0)
+            candidate_key = payload.get(
+                "camelot_key", entry.get("camelot_key", ""))
+            distance = (
+                (index - current_index) % len(self.playlist)
+                if current_index >= 0 else index)
+            candidates.append((
+                plan["score"], -distance, entry, payload, candidate_bpm,
+                candidate_key, plan))
+
+        if not candidates:
+            self.statusBar().showMessage(
+                "No other analyzed playlist tracks are compatible with this deck's tempo.",
+                4000)
+            return
+        candidates.sort(key=lambda candidate: (candidate[0], candidate[1]), reverse=True)
+        _, _, next_entry, next_payload, next_bpm, next_key, plan = candidates[0]
+
+        target_id = "B" if source_id == "A" else "A"
+        target = AUDIO_ENGINE.deck_b if target_id == "B" else AUDIO_ENGINE.deck_a
+        target_widget = self.deck_b if target_id == "B" else self.deck_a
+        self._load_playlist_entry_onto_deck(next_entry, target_id)
+        if (target.audio is None or target.entry is None
+                or target.entry.get("audio_path") != next_entry.get("audio_path")):
+            return
+
+        initial_target_factor = target.pitch_factor
+        target_factor = plan["factor"] or 1.0
+        target.set_pitch_factor(target_factor)
+        target_widget.set_pitch_factor(target_factor)
+        target.set_transition_gain(0.0)
+        context = {
+            "phase": "preparing",
+            "source": source,
+            "target": target,
+            "source_widget": self.deck_a if source_id == "A" else self.deck_b,
+            "target_widget": target_widget,
+            "source_id": source_id,
+            "target_id": target_id,
+            "source_entry": source_entry,
+            "target_entry": next_entry,
+            "source_payload": source_payload,
+            "target_payload": next_payload,
+            "source_bpm": source_bpm,
+            "target_bpm": next_bpm,
+            "target_key": next_key,
+            "plan": plan,
+            "initial_target_factor": initial_target_factor,
+            "target_factor": target_factor,
+        }
+        self._automatic_transition = context
+        if abs(target_factor - 1.0) > 0.001:
+            worker = TransitionStretchWorker(
+                target.audio, target.stems, target_factor, self)
+            worker.prepared.connect(
+                lambda result, transition=context:
+                    self._on_transition_stretched(transition, result))
+            worker.failed.connect(
+                lambda error, transition=context:
+                    self._on_transition_stretch_failed(transition, error))
+            self._transition_stretch_worker = worker
+            self.dj_auto_transition_button.setText("Preparing transition…")
+            self.dj_auto_transition_button.setEnabled(False)
+            worker.start()
+            return
+        self._schedule_automatic_transition(context)
+
+    def _on_transition_stretched(self, context, result):
+        if self._automatic_transition is not context:
+            return
+        self._transition_stretch_worker = None
+        context["target"].install_keylock_audio(
+            result["audio"], result["stems"], result["factor"])
+        self._schedule_automatic_transition(context)
+
+    def _on_transition_stretch_failed(self, context, error):
+        if self._automatic_transition is not context:
+            return
+        self._transition_stretch_worker = None
+        context["target"].set_transition_gain(1.0)
+        self._restore_transition_pitch(context)
+        self._automatic_transition = None
+        self.dj_auto_transition_button.setText("Automatic Transition")
+        self.dj_auto_transition_button.setEnabled(True)
+        self.statusBar().showMessage(
+            f"Could not prepare pitch-preserved beatmatching: {error}", 8000)
+
+    def _schedule_automatic_transition(self, transition):
+        source = transition["source"]
+        target = transition["target"]
+        if (
+            source.entry is None
+            or source.entry.get("audio_path")
+            != transition["source_entry"].get("audio_path")
+            or not source.is_playing()
+            or target.entry is None
+            or target.entry.get("audio_path")
+            != transition["target_entry"].get("audio_path")
+        ):
+            if (
+                target.entry is not None
+                and target.entry.get("audio_path")
+                == transition["target_entry"].get("audio_path")
+            ):
+                target.set_transition_gain(1.0)
+                self._restore_transition_pitch(transition)
+            self._finish_automatic_transition()
+            return
+        source_bpm = transition["source_bpm"]
+        effective_bpm = source_bpm * source.pitch_factor
+        source_position = source.position()
+        source_out = transition["plan"]["source_out"]
+        if transition["source_payload"].get("frames"):
+            source_out = next_phrase_boundary(
+                transition["source_payload"], source_position, effective_bpm)
+            if source_out >= source.duration() - 0.05:
+                phrase_points = transition["source_widget"].waveform.eighth_bar_times
+                source_out = next(
+                    (float(value) for value in phrase_points
+                     if float(value) > source_position + 0.05),
+                    source_position)
+        else:
+            phrase_points = transition["source_widget"].waveform.eighth_bar_times
+            source_out = next(
+                (float(value) for value in phrase_points
+                 if float(value) > source_position + 0.05),
+                source_position)
+        source_out = max(source_position, source_out)
+        start_delay = max(0.0, source_out - source_position) / max(
+            source.pitch_factor, 0.1)
+        remaining_sec = max(
+            0.0, source.duration() - source_out) / max(source.pitch_factor, 0.1)
+        beats = transition["plan"]["duration_beats"]
+        profile = transition_duration_profile(
+            beats * 60.0 / max(1.0, effective_bpm), beats, remaining_sec)
+        if remaining_sec < 2.0:
+            self._restore_transition_pitch(transition)
+            self._automatic_transition = None
+            target.set_transition_gain(1.0)
+            self.dj_auto_transition_button.setText("Automatic Transition")
+            self.dj_auto_transition_button.setEnabled(True)
+            self.statusBar().showMessage(
+                "Not enough outgoing audio remains for a safe transition.", 5000)
+            return
+
+        target.seek_seconds(transition["plan"]["incoming_entry"])
+        target.set_playing(False)
+        transition.update({
+            "phase": "waiting",
+            "source_out": source_out,
+            "start_value": self.crossfader.value(),
+            "end_value": 1000 if transition["target_id"] == "B" else 0,
+            "start_time": time.monotonic() + start_delay,
+            "duration": profile["effective_sec"],
+            "duration_profile": profile,
+            "started": False,
+        })
+        self.dj_auto_transition_timer.start()
+        label = transition["target_entry"].get("name", "Untitled")
+        self.dj_auto_transition_button.setText("Transitioning…")
+        self.dj_auto_transition_button.setEnabled(False)
+        self.crossfader.setEnabled(False)
+        self.statusBar().showMessage(
+            f"{transition['plan']['reason']} · "
+            f"{'shortened to ' if profile['shortened'] else ''}"
+            f"{profile['effective_sec']:.1f}s → {label}",
+            7000)
+
+    def _apply_automatic_transition(self, transition, progress):
+        smooth = progress * progress * (3.0 - 2.0 * progress)
+        source = transition["source"]
+        target = transition["target"]
+        plan = transition["plan"]
+        style = plan["style"]
+        target.set_transition_gain(smooth)
+        fader = transition["start_value"] + (
+            transition["end_value"] - transition["start_value"]) * smooth
+        self.crossfader.setValue(round(fader))
+
+        source_stems = set(source.stems)
+        target_stems = set(target.stems)
+        source_gains = {key: 1.0 for key in source_stems}
+        target_gains = {key: 1.0 for key in target_stems}
+        bass_swap = max(0.0, min(1.0, (progress - 0.30) / 0.42))
+        bass_swap = bass_swap * bass_swap * (3.0 - 2.0 * bass_swap)
+        if style == "bass_swap":
+            if "bass" in source_gains:
+                source_gains["bass"] = 1.0 - bass_swap
+            if "bass" in target_gains:
+                target_gains["bass"] = bass_swap
+
+        source_vocals = plan["source_metrics"]["vocals"]
+        target_vocals = plan["incoming_metrics"]["vocals"]
+        if source_vocals > 0.25 and target_vocals > 0.25:
+            vocal_in = max(0.0, min(1.0, (progress - 0.55) / 0.35))
+            if "vocals" in source_gains:
+                source_gains["vocals"] = 1.0 - smooth
+            if "vocals" in target_gains:
+                target_gains["vocals"] = vocal_in
+        source.set_stem_gains(source_gains, fade_seconds=0.0)
+        target.set_stem_gains(target_gains, fade_seconds=0.0)
+
+        source_low = (
+            -3.0 * bass_swap if source_stems else -15.0 * bass_swap
+        ) if style == "bass_swap" else -8.0 * smooth
+        target_low = (
+            -3.0 * (1.0 - bass_swap) if target_stems
+            else -15.0 * (1.0 - bass_swap)
+        ) if style == "bass_swap" else -8.0 * (1.0 - smooth)
+        source_filter = 0.0
+        target_filter = -0.25 * (1.0 - smooth)
+        echo_wet = 0.0
+        reverb_wet = 0.0
+        if style == "filter_blend":
+            source_filter = 0.32 * smooth
+            target_filter = -0.35 * (1.0 - smooth)
+        elif style == "echo_out":
+            source_filter = -0.72 * smooth
+            echo_wet = 0.48 * max(0.0, (progress - 0.55) / 0.45)
+            reverb_wet = 0.24 * max(0.0, (progress - 0.70) / 0.30)
+
+        source.set_dsp_controls(
+            low_db=source_low,
+            mid_db=-6.0 * smooth,
+            high_db=-4.0 * smooth,
+            filter=source_filter,
+            echo_wet=echo_wet,
+            echo_seconds=60.0 / max(40.0, transition["source_bpm"]) * 0.5,
+            echo_feedback=0.42,
+            reverb_wet=reverb_wet,
+        )
+        target.set_dsp_controls(
+            low_db=target_low,
+            mid_db=-8.0 * (1.0 - smooth),
+            high_db=-7.0 * (1.0 - smooth),
+            filter=target_filter,
+        )
+
+    def _complete_automatic_transition(self, transition):
+        source = transition["source"]
+        target = transition["target"]
+        source.set_playing(False)
+        source.set_transition_gain(1.0)
+        source.set_stem_gains({key: 1.0 for key in source.stems}, fade_seconds=0.0)
+        source.set_stem_mix_enabled(False, fade_seconds=0.0)
+        source.set_dsp_controls()
+        target.set_transition_gain(1.0)
+        target.set_stem_gains({key: 1.0 for key in target.stems}, fade_seconds=0.35)
+        target.set_stem_mix_enabled(False, fade_seconds=0.35)
+        target.set_dsp_controls()
+
+        factor = transition["target_factor"]
+        if target.keylock and abs(factor - 1.0) > 0.001:
+            target.set_keylock(False)
+            transition["phase"] = "pitch_restore"
+            transition["restore_factor"] = factor
+            transition["restore_start"] = time.monotonic()
+            transition["restore_duration"] = max(
+                4.0, 32.0 * 60.0 / max(1.0, transition["source_bpm"]))
+            self.dj_auto_transition_button.setText("Resetting pitch…")
+            return
+        self._finish_automatic_transition()
+
+    def _restore_transition_pitch(self, transition):
+        target = transition["target"]
+        if target.keylock:
+            target.set_keylock(False)
+        factor = transition["initial_target_factor"]
+        target.set_pitch_factor(factor)
+        transition["target_widget"].set_pitch_factor(factor)
+
+    def _finish_automatic_transition(self):
+        self._automatic_transition = None
+        self.dj_auto_transition_timer.stop()
+        self.crossfader.setEnabled(True)
+        self.dj_auto_transition_button.setText("Automatic Transition")
+        self.dj_auto_transition_button.setEnabled(True)
+
+    def _cancel_automatic_transition(self):
+        transition = self._automatic_transition
+        if transition:
+            target = transition.get("target")
+            if target is not None:
+                target.set_playing(False)
+                target.set_transition_gain(1.0)
+                target.set_dsp_controls()
+                target.set_stem_gains(
+                    {key: 1.0 for key in target.stems}, fade_seconds=0.0)
+                target.set_stem_mix_enabled(False, fade_seconds=0.0)
+                self._restore_transition_pitch(transition)
+        self._transition_stretch_worker = None
+        self._automatic_transition = None
+        self.dj_auto_transition_timer.stop()
+        self.crossfader.setEnabled(True)
+        self.dj_auto_transition_button.setText("Automatic Transition")
+        self.dj_auto_transition_button.setEnabled(True)
+
+    def _advance_automatic_transition(self):
+        transition = self._automatic_transition
+        if transition is None:
+            self.dj_auto_transition_timer.stop()
+            return
+        if (
+            transition["source"].entry is None
+            or transition["source"].entry.get("audio_path")
+            != transition["source_entry"].get("audio_path")
+            or transition["target"].entry is None
+            or transition["target"].entry.get("audio_path")
+            != transition["target_entry"].get("audio_path")
+        ):
+            self._finish_automatic_transition()
+            return
+        now = time.monotonic()
+        if transition["phase"] == "preparing":
+            return
+        if transition["phase"] == "waiting":
+            if not transition["source"].is_playing():
+                transition["target"].set_transition_gain(1.0)
+                self._restore_transition_pitch(transition)
+                self._finish_automatic_transition()
+                return
+            if now < transition["start_time"]:
+                return
+            transition["source"].set_stem_mix_enabled(
+                bool(transition["source"].stems), fade_seconds=0.15)
+            transition["target"].set_stem_mix_enabled(
+                bool(transition["target"].stems), fade_seconds=0.15)
+            transition["target"].set_playing(True)
+            transition["started"] = True
+            transition["phase"] = "mixing"
+
+        if transition["phase"] == "mixing":
+            progress = min(
+                1.0, max(0.0, (now - transition["start_time"])
+                         / max(0.25, transition["duration"])))
+            self._apply_automatic_transition(transition, progress)
+            if progress >= 1.0:
+                self._complete_automatic_transition(transition)
+            return
+
+        if transition["phase"] == "pitch_restore":
+            progress = min(
+                1.0, max(0.0, (now - transition["restore_start"])
+                         / transition["restore_duration"]))
+            smooth = progress * progress * (3.0 - 2.0 * progress)
+            factor = transition["restore_factor"] + (
+                1.0 - transition["restore_factor"]) * smooth
+            transition["target_widget"].set_pitch_factor(factor)
+            transition["target"].set_pitch_factor(factor)
+            if progress >= 1.0:
+                transition["target_widget"].set_pitch_factor(1.0)
+                transition["target"].set_pitch_factor(1.0)
+                self._finish_automatic_transition()
 
     def _frames_for_payload(self, payload):
         frames_data = payload.get("frames", [])
