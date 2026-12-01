@@ -18,6 +18,7 @@ import soundfile as sf
 import sounddevice as sd
 from audio_dsp import DeckDSP
 from dj_transition import (
+    choose_transition_candidate,
     next_phrase_boundary,
     plan_candidate,
     transition_duration_profile,
@@ -4785,6 +4786,23 @@ class DMXController(QMainWindow):
             "frames": [],
         }
         current_path = source_entry.get("audio_path", "")
+        selected_audio_path = None
+        selected_item = self.dj_playlist_widget.currentItem()
+        if selected_item is not None:
+            selected_index = selected_item.data(Qt.ItemDataRole.UserRole)
+            if selected_index is None or not 0 <= selected_index < len(self.playlist):
+                self.statusBar().showMessage(
+                    "The selected playlist track is no longer available.", 4000)
+                return
+            selected_entry = self.playlist[selected_index]
+            selected_audio_path = selected_entry.get("audio_path", "")
+            if not selected_audio_path:
+                self.statusBar().showMessage(
+                    "The selected playlist track has no audio file.", 4000)
+                return
+            if selected_audio_path == current_path:
+                selected_audio_path = None
+
         current_index = next(
             (i for i, entry in enumerate(self.playlist)
              if entry.get("audio_path", "") == current_path), -1)
@@ -4812,13 +4830,22 @@ class DMXController(QMainWindow):
                 plan["score"], -distance, entry, payload, candidate_bpm,
                 candidate_key, plan))
 
-        if not candidates:
-            self.statusBar().showMessage(
-                "No other analyzed playlist tracks are compatible with this deck's tempo.",
-                4000)
+        selected = choose_transition_candidate(
+            candidates, preferred_audio_path=selected_audio_path)
+        if selected is None:
+            if selected_audio_path:
+                selected_entry = self.playlist[selected_index]
+                self.statusBar().showMessage(
+                    f"'{selected_entry.get('name', 'Selected track')}' isn't "
+                    "analyzed or can't be beatmatched with this deck; no substitute "
+                    "track was chosen.",
+                    7000)
+            else:
+                self.statusBar().showMessage(
+                    "No compatible analyzed playlist tracks are available.",
+                    4000)
             return
-        candidates.sort(key=lambda candidate: (candidate[0], candidate[1]), reverse=True)
-        _, _, next_entry, next_payload, next_bpm, next_key, plan = candidates[0]
+        _, _, next_entry, next_payload, next_bpm, next_key, plan = selected
 
         target_id = "B" if source_id == "A" else "A"
         target = AUDIO_ENGINE.deck_b if target_id == "B" else AUDIO_ENGINE.deck_a
@@ -4976,10 +5003,11 @@ class DMXController(QMainWindow):
         target = transition["target"]
         plan = transition["plan"]
         style = plan["style"]
-        target.set_transition_gain(smooth)
         fader = transition["start_value"] + (
             transition["end_value"] - transition["start_value"]) * smooth
         self.crossfader.setValue(round(fader))
+        target.set_transition_gain(min(
+            1.0, smooth / max(target.crossfade_gain, 0.001)))
 
         source_stems = set(source.stems)
         target_stems = set(target.stems)
@@ -5005,10 +5033,10 @@ class DMXController(QMainWindow):
         target.set_stem_gains(target_gains, fade_seconds=0.0)
 
         source_low = (
-            -3.0 * bass_swap if source_stems else -15.0 * bass_swap
+            -6.0 * bass_swap if source_stems else -15.0 * bass_swap
         ) if style == "bass_swap" else -8.0 * smooth
         target_low = (
-            -3.0 * (1.0 - bass_swap) if target_stems
+            -6.0 * (1.0 - bass_swap) if target_stems
             else -15.0 * (1.0 - bass_swap)
         ) if style == "bass_swap" else -8.0 * (1.0 - smooth)
         source_filter = 0.0

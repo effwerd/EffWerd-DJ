@@ -3,6 +3,7 @@ import unittest
 from dj_transition import (
     best_tempo_match,
     camelot_distance,
+    choose_transition_candidate,
     next_phrase_boundary,
     plan_candidate,
     transition_duration_profile,
@@ -64,6 +65,20 @@ class TransitionPlanningTests(unittest.TestCase):
         self.assertEqual(profile["effective_sec"], 15)
         self.assertEqual(profile["effective_beats"], 32)
         self.assertTrue(profile["shortened"])
+
+    def test_explicitly_selected_candidate_overrides_automatic_ranking(self):
+        highest = (0.95, 0, {"audio_path": "best-match.wav"})
+        selected = (0.70, -1, {"audio_path": "selected.wav"})
+        self.assertIs(
+            choose_transition_candidate([highest, selected], "selected.wav"),
+            selected,
+        )
+        self.assertIsNone(
+            choose_transition_candidate([highest], "missing.wav"))
+        self.assertIs(
+            choose_transition_candidate([selected, highest]),
+            highest,
+        )
 
 
 if __name__ == "__main__":
